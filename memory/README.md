@@ -15,8 +15,30 @@ Long-term memory server with hybrid search (full-text + vector similarity) and t
 |---|---|
 | `remember` | Store a memory with optional category and tags |
 | `recall` | Search memories by query. Hybrid scoring: text relevance + vector similarity + temporal decay |
-| `forget` | Delete by ID or bulk delete older than N days |
+| `forget` | Record a request to delete by ID or to bulk delete older than N days. Deletes nothing by itself |
 | `memory_stats` | Statistics per category (count, storage) |
+
+## Deleting Memories (Human Confirmation)
+
+`forget` only records a request and returns the same receipt text with a request ID every time.
+Deletion runs only when a human confirms the request in a terminal, outside MCP.
+
+```bash
+uv run python confirm.py list                  # pending requests and their current targets
+uv run python confirm.py confirm <request_id>  # shows the targets, then deletes after you type "yes"
+uv run python confirm.py cancel <request_id>
+```
+
+What it does:
+
+- Binds each request to the memory IDs that match when `forget` is called, and to a fingerprint of their content
+- Expires a request after 30 minutes and executes it at most once
+- Refuses to run an expired, already confirmed, cancelled, or changed request (content edited, memory gone, or a bulk target refreshed by `recall`)
+
+What it does not do:
+
+- It does not check who calls the server. stdio has no verified user, so no identity is passed through, and arguments filled in by the model are not treated as identity
+- It does not offer confirmation as an MCP tool. An agent that can run shell commands on the same machine can still run `confirm.py`; this only keeps confirmation off the MCP path
 
 ## How Search Works
 
@@ -80,6 +102,7 @@ make setup    # Install dependencies + download ONNX model
 make run      # Run server (stdio)
 make inspect  # MCP Inspector
 make test     # Run smoke test (remember → recall → stats)
+uv run --with pytest pytest  # Unit tests (temporary DB, no model download)
 ```
 
 ## Architecture

@@ -26,9 +26,11 @@ def test_every_tool_declares_annotations() -> None:
     assert all(got.values()), got
 
 
-def test_only_stats_is_read_only_and_only_forget_is_destructive() -> None:
+def test_only_stats_is_read_only_and_no_tool_is_destructive() -> None:
     got = list_annotations()
     assert [n for n, a in got.items() if a.get("readOnlyHint")] == ["memory_stats"]
-    assert [n for n, a in got.items() if a.get("destructiveHint")] == ["forget"]
+    # forget は依頼を記録するだけで、削除は MCP の外の確定でだけ起きる。
+    assert [n for n, a in got.items() if a.get("destructiveHint")] == []
+    assert got["forget"]["idempotentHint"] is False
     # recall は検索のたびに参照の時刻を書き換えるので、読み取り専用にしない。
     assert got["recall"]["readOnlyHint"] is False

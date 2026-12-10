@@ -7,8 +7,10 @@
 - 複合検索: ベクトル類似度 + テキスト検索(FTS5) + 時間減衰
 """
 
+import hashlib
 import json
 import math
+import secrets
 import sqlite3
 import time
 from pathlib import Path
@@ -22,6 +24,12 @@ mcp = FastMCP("memory-server")
 DB_PATH = Path(__file__).parent / "memory.db"
 MODEL_DIR = Path(__file__).parent / "model"
 HALF_LIFE_DAYS = 14  # 時間減衰の半減期
+FORGET_REQUEST_TTL_SECONDS = 30 * 60
+FORGET_RECEIPT = (
+    "削除の依頼を記録しました。まだ何も削除していません。"
+    "人が30分以内にこのサーバーの外で確定したときだけ削除します。依頼 ID: {request_id}"
+)
+FORGET_TARGET_COLUMNS = "id, content, category, tags, created_at, accessed_at"
 
 # Embedding
 _session = None
@@ -201,8 +209,36 @@ def _init_db():
         END
     """)
 
+    # forget の依頼。確定は confirm.py の CLI からだけ行う
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS forget_requests (
+            id TEXT PRIMARY KEY,
+            target_ids TEXT NOT NULL,
+            accessed_before REAL,
+            fingerprint TEXT NOT NULL,
+            created_at REAL NOT NULL,
+            expires_at REAL NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending'
+        )
+    """)
+
     conn.commit()
     return conn
+
+
+def forget_targets(conn: sqlite3.Connection, target_ids: str) -> list[tuple]:
+    """依頼に結び付けた id の記憶を、今の DB から読む。target_ids は id の JSON 配列。"""
+    return conn.execute(
+        f"""SELECT {FORGET_TARGET_COLUMNS} FROM memories
+            WHERE id IN (SELECT value FROM json_each(?)) ORDER BY id""",
+        (target_ids,),
+    ).fetchall()
+
+
+def forget_fingerprint(rows: list[tuple]) -> str:
+    # accessed_at は recall のたびに変わるので指紋に入れず、一括の依頼だけ確定時に別に照らす
+    payload = json.dumps([list(row[:5]) for row in rows], ensure_ascii=False)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 def _temporal_decay(created_at: float, accessed_at: float) -> float:
@@ -377,31 +413,47 @@ def recall(query: str, limit: int = 5, category: str | None = None, rerank: bool
     return "\n---\n".join(output)
 
 
-@mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=True))
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False))
 def forget(memory_id: int | None = None, older_than_days: int | None = None) -> str:
-    """Purpose: Delete memories by ID or by staleness (days since last access).
+    """Purpose: Record a request to delete memories by ID or by staleness (days since last access). This tool deletes nothing.
     Use when: The user explicitly asks to remove a specific memory, or to clean up old/outdated memories.
-    Do not use when: The user has not explicitly requested deletion. Never proactively delete memories.
-    Notes: Provide either memory_id for single deletion or older_than_days for bulk cleanup. At least one parameter is required."""
+    Do not use when: The user has not explicitly requested deletion. Never proactively request deletion.
+    Notes: Provide either memory_id or older_than_days. The request is bound to the memories that match at call time and expires in 30 minutes. Deletion runs only if a human confirms the request outside MCP. Report the returned request ID to the user."""
+    if memory_id is None and older_than_days is None:
+        return "memory_id または older_than_days を指定してください"
+
     conn = _init_db()
+    now = time.time()
 
     if memory_id is not None:
-        conn.execute("DELETE FROM memories WHERE id = ?", (memory_id,))
-        conn.commit()
-        conn.close()
-        return f"記憶 ID:{memory_id} を削除しました"
+        accessed_before = None
+        rows = conn.execute(
+            f"SELECT {FORGET_TARGET_COLUMNS} FROM memories WHERE id = ? ORDER BY id", (memory_id,)
+        ).fetchall()
+    else:
+        accessed_before = now - (older_than_days * 86400)
+        rows = conn.execute(
+            f"SELECT {FORGET_TARGET_COLUMNS} FROM memories WHERE accessed_at < ? ORDER BY id",
+            (accessed_before,),
+        ).fetchall()
 
-    if older_than_days is not None:
-        cutoff = time.time() - (older_than_days * 86400)
-        cursor = conn.execute(
-            "DELETE FROM memories WHERE accessed_at < ?", (cutoff,)
-        )
-        deleted = cursor.rowcount
-        conn.commit()
-        conn.close()
-        return f"{older_than_days}日以上アクセスされていない記憶を{deleted}件削除しました"
+    request_id = secrets.token_hex(4)
+    conn.execute(
+        """INSERT INTO forget_requests (id, target_ids, accessed_before, fingerprint, created_at, expires_at)
+           VALUES (?, ?, ?, ?, ?, ?)""",
+        (
+            request_id,
+            json.dumps([row[0] for row in rows]),
+            accessed_before,
+            forget_fingerprint(rows),
+            now,
+            now + FORGET_REQUEST_TTL_SECONDS,
+        ),
+    )
+    conn.commit()
+    conn.close()
 
-    return "memory_id または older_than_days を指定してください"
+    return FORGET_RECEIPT.format(request_id=request_id)
 
 
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
