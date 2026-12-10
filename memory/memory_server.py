@@ -50,7 +50,6 @@ def _get_embedding_session():
         from huggingface_hub import hf_hub_download
 
         model_path = MODEL_DIR / "model.onnx"
-        tokenizer_path = MODEL_DIR / "tokenizer.json"
 
         if not model_path.exists():
             MODEL_DIR.mkdir(parents=True, exist_ok=True)
