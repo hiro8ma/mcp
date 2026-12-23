@@ -21,8 +21,16 @@ jobs:
         id: lychee
         uses: lycheeverse/lychee-action@v2
         with:
-          args: --no-progress --exclude-mail 'README.md' '*/README.md'
+          args: --no-progress 'README.md' '*/README.md'
           fail: false
+
+      # fail: false なので、lychee が起動に失敗しても上の step は成功になる。
+      - name: Fail if the link check did not run
+        run: |
+          if ! grep -q 'Total' lychee/out.md; then
+            echo "::error::リンクの検査が動いていない。lychee の step のログを見る"
+            exit 1
+          fi
 
       - name: Check README references real paths
         id: drift
@@ -49,6 +57,7 @@ jobs:
               [ -f lychee/out.md ] && cat lychee/out.md
               [ -f drift-report.txt ] && cat drift-report.txt
             } > issue-body.txt
+            gh label create docs-triage --description "docs-triage ループの検出結果" --force
             gh issue create --title "docs-triage: リンク切れ / README 乖離を検出" \
               --label docs-triage --body-file issue-body.txt
           fi
